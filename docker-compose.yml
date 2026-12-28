@@ -1,5 +1,6 @@
 # Local infrastructure and application services for ContractOps AI.
 # All stateful components run locally at zero cloud cost.
+name: contract-ops-ai
 services:
   postgres:
     image: pgvector/pgvector:pg16
