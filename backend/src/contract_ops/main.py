@@ -4,14 +4,16 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from contract_ops.api.health import router as health_router
+from contract_ops.api.matters import router as workspace_router
 from contract_ops.core.config import get_settings
+from contract_ops.core.errors import register_exception_handlers
 
 
 def create_app() -> FastAPI:
     """Construct and configure the FastAPI application instance.
 
     Returns:
-        FastAPI: Configured ASGI application with CORS and health routes.
+        FastAPI: Configured ASGI application with CORS, error handlers, and API routes.
     """
     settings = get_settings()
     app = FastAPI(
@@ -19,6 +21,7 @@ def create_app() -> FastAPI:
         version="0.1.0",
         description="Multi-tenant agentic legal workflow and document execution API.",
     )
+    register_exception_handlers(app)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins,
@@ -27,6 +30,7 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
     app.include_router(health_router)
+    app.include_router(workspace_router)
     return app
 
 
