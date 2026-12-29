@@ -11,12 +11,15 @@ from contract_ops.api.deps import (
     get_task_dispatcher,
     require_tenant_resource,
 )
+from contract_ops.core.errors import ProblemDetailsError
 from contract_ops.core.security import TenantContext, get_tenant_context
 from contract_ops.db.models import Document, Matter, Playbook, WorkflowJob
 from contract_ops.db.mongo import MongoRepository
 from contract_ops.db.postgres_repo import record_audit_log
 from contract_ops.db.session import get_db_session
 from contract_ops.domain.schemas import (
+    ApprovalRequest,
+    ApprovalResponse,
     WorkflowDetailResponse,
     WorkflowStartRequest,
     WorkflowStartResponse,
@@ -188,3 +191,66 @@ async def list_matter_workflows(
             )
         )
     return results
+
+
+@router.post(
+    "/workflows/{job_id}/approve",
+    response_model=ApprovalResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def approve_workflow(
+    job_id: uuid.UUID,
+    body: ApprovalRequest,
+    ctx: TenantContext = Depends(get_tenant_context),
+    session: AsyncSession = Depends(get_db_session),
+    dispatcher: TaskDispatcher = Depends(get_task_dispatcher),
+) -> ApprovalResponse:
+    """Submit a human-in-the-loop approval or rejection to resume an interrupted workflow.
+
+    Args:
+        job_id: Target WorkflowJob UUID currently in `AWAITING_APPROVAL` status.
+        body: Reviewer decision payload.
+        ctx: Authenticated tenant context.
+        session: Injected async database session.
+        dispatcher: Injected Celery/RabbitMQ task dispatcher.
+
+    Returns:
+        ApprovalResponse: Resumption confirmation and Celery task ID.
+    """
+    job = await require_tenant_resource(
+        session, model=WorkflowJob, resource_id=job_id, ctx=ctx, resource_name="WorkflowJob"
+    )
+    if job.status != "AWAITING_APPROVAL":
+        raise ProblemDetailsError(
+            status_code=409,
+            title="Conflict",
+            detail=(
+                f"Workflow job {job_id} is in status '{job.status}', expected AWAITING_APPROVAL."
+            ),
+            error_type="workflow-not-awaiting-approval",
+        )
+
+    job.status = "RESUMING"
+    task_id = dispatcher.dispatch_resume(
+        tenant_id=str(ctx.tenant_id),
+        job_id=str(job.id),
+        decision=body.decision,
+        selected_redline_ids=body.selected_redline_ids,
+        comment=body.comment,
+    )
+    job.celery_task_id = task_id
+    await record_audit_log(
+        session,
+        tenant_id=ctx.tenant_id,
+        actor_id=ctx.actor_id,
+        action="workflow.resumed",
+        resource_type="workflow_job",
+        resource_id=job.id,
+        metadata={
+            "decision": body.decision,
+            "selected_redline_ids": body.selected_redline_ids,
+            "task_id": task_id,
+        },
+    )
+    await session.commit()
+    return ApprovalResponse(job_id=job.id, status=job.status, task_id=task_id)

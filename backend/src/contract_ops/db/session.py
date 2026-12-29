@@ -1,5 +1,6 @@
 """SQLAlchemy async and sync engine/session factories."""
 
+import asyncio
 from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
 
@@ -11,10 +12,12 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import NullPool
 
 from contract_ops.core.config import Settings, get_settings
 
 _async_engine: AsyncEngine | None = None
+_async_engine_loop: asyncio.AbstractEventLoop | None = None
 _async_session_factory: async_sessionmaker[AsyncSession] | None = None
 _sync_engine: Engine | None = None
 _sync_session_factory: sessionmaker[Session] | None = None
@@ -23,16 +26,34 @@ _sync_session_factory: sessionmaker[Session] | None = None
 def get_async_engine(settings: Settings | None = None) -> AsyncEngine:
     """Return or initialize the singleton async SQLAlchemy engine.
 
+    Uses `NullPool` in test mode and rebinds cleanly if the active event loop
+    changes (for example across Starlette `TestClient` portals).
+
     Args:
         settings: Optional settings override; defaults to cached Settings.
 
     Returns:
         AsyncEngine: Configured async engine for FastAPI handlers.
     """
-    global _async_engine
+    global _async_engine, _async_engine_loop, _async_session_factory
+    try:
+        current_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+    except RuntimeError:
+        current_loop = None
+
+    # Rebind cached engine when the event loop changes (e.g., across TestClient portals).
+    if _async_engine is not None and _async_engine_loop is not current_loop:
+        _async_engine = None
+        _async_session_factory = None
+
     if _async_engine is None:
         cfg = settings or get_settings()
-        _async_engine = create_async_engine(cfg.database_url, pool_pre_ping=True)
+        # Use NullPool locally/in tests to avoid cross-loop pooled connection errors.
+        if cfg.app_env in ("local", "test"):
+            _async_engine = create_async_engine(cfg.database_url, poolclass=NullPool)
+        else:
+            _async_engine = create_async_engine(cfg.database_url, pool_pre_ping=True)
+        _async_engine_loop = current_loop
     return _async_engine
 
 
@@ -48,9 +69,10 @@ def get_async_session_factory(
         async_sessionmaker[AsyncSession]: Sessionmaker bound to the async engine.
     """
     global _async_session_factory
+    engine = get_async_engine(settings)
     if _async_session_factory is None:
         _async_session_factory = async_sessionmaker(
-            get_async_engine(settings),
+            engine,
             expire_on_commit=False,
         )
     return _async_session_factory
