@@ -5,6 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from contract_ops.api.health import router as health_router
 from contract_ops.api.matters import router as workspace_router
+from contract_ops.api.workflows import router as workflows_router
 from contract_ops.core.config import get_settings
 from contract_ops.core.errors import register_exception_handlers
 
@@ -31,6 +32,7 @@ def create_app() -> FastAPI:
     )
     app.include_router(health_router)
     app.include_router(workspace_router)
+    app.include_router(workflows_router)
     return app
 
 

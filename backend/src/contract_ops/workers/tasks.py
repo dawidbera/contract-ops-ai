@@ -8,9 +8,10 @@ from sqlalchemy import delete, select
 
 from contract_ops.ai.embeddings import EmbeddingProvider
 from contract_ops.ai.parser import parse_document_bytes
+from contract_ops.ai.workflow import execute_legal_workflow, resume_legal_workflow_graph
 from contract_ops.core.config import get_settings
 from contract_ops.db.blob import BlobStorageClient
-from contract_ops.db.models import AuditLog, Document, DocumentChunk
+from contract_ops.db.models import AuditLog, Document, DocumentChunk, WorkflowJob
 from contract_ops.db.mongo import MongoRepository
 from contract_ops.db.session import sync_session_scope
 from contract_ops.workers.celery_app import celery_app
@@ -189,3 +190,169 @@ def ingest_document(
                 payload={"error": str(exc)},
             )
             raise
+
+
+@celery_app.task(  # type: ignore[untyped-decorator]
+    bind=True,
+    name="contract_ops.workers.tasks.run_legal_workflow",
+    max_retries=2,
+)
+def run_legal_workflow(
+    self: Task[[str, str, str | None, str | None, str | None], dict[str, Any]],
+    *,
+    tenant_id: str,
+    job_id: str,
+    playbook_id: str | None = None,
+    target_language: str | None = None,
+    llm_provider: str | None = None,
+) -> dict[str, Any]:
+    """Execute a LangGraph legal workflow asynchronously in Celery.
+
+    Args:
+        self: Bound Celery task instance.
+        tenant_id: Owning tenant UUID string.
+        job_id: WorkflowJob UUID string.
+        playbook_id: Optional Playbook UUID string.
+        target_language: Optional translation language.
+        llm_provider: Optional LLM provider override.
+
+    Returns:
+        dict[str, Any]: Workflow status (`AWAITING_APPROVAL` or `COMPLETED`).
+    """
+    settings = get_settings()
+    job_uuid = uuid.UUID(job_id)
+    tenant_uuid = uuid.UUID(tenant_id)
+
+    with redis_distributed_lock(settings.redis_url, f"lock:workflow:{job_id}") as acquired:
+        if not acquired:
+            return {"status": "SKIPPED_LOCKED", "job_id": job_id}
+
+        # Persist RUNNING first so callers see progress without holding DB locks during LLM calls.
+        with sync_session_scope(settings) as session:
+            job = session.execute(
+                select(WorkflowJob).where(
+                    WorkflowJob.id == job_uuid,
+                    WorkflowJob.tenant_id == tenant_uuid,
+                )
+            ).scalar_one_or_none()
+            if job is None:
+                return {"status": "NOT_FOUND", "job_id": job_id}
+            matter_id = str(job.matter_id)
+            document_id = str(job.document_id)
+            thread_id = job.thread_id
+            workflow_type = job.workflow_type
+            job.status = "RUNNING"
+
+        try:
+            return execute_legal_workflow(
+                settings,
+                tenant_id=tenant_id,
+                matter_id=matter_id,
+                document_id=document_id,
+                job_id=job_id,
+                thread_id=thread_id,
+                workflow_type=workflow_type,
+                playbook_id=playbook_id,
+                target_language=target_language,
+                llm_provider=llm_provider,
+            )
+        except Exception as exc:
+            retries = self.request.retries
+            if retries < self.max_retries:
+                raise self.retry(exc=exc, countdown=min(30, 2 ** (retries + 1))) from exc
+            # Surface FAILED only on the final attempt; re-raising routes the message to DLQ.
+            with sync_session_scope(settings) as session:
+                job = session.get(WorkflowJob, job_uuid)
+                if job is not None:
+                    job.status = "FAILED"
+                    job.error_message = str(exc)
+            publish_matter_event(
+                settings.redis_url,
+                tenant_id=tenant_id,
+                matter_id=matter_id,
+                job_id=job_id,
+                document_id=document_id,
+                event="workflow.failed",
+                step="failed",
+                status="FAILED",
+                payload={"error": str(exc)},
+            )
+            raise
+
+
+@celery_app.task(  # type: ignore[untyped-decorator]
+    bind=True,
+    name="contract_ops.workers.tasks.resume_legal_workflow",
+    max_retries=2,
+)
+def resume_legal_workflow(
+    self: Task[[str, str, str, list[str], str | None], dict[str, Any]],
+    *,
+    tenant_id: str,
+    job_id: str,
+    decision: str,
+    selected_redline_ids: list[str],
+    comment: str | None = None,
+) -> dict[str, Any]:
+    """Resume an interrupted LangGraph workflow after human approval or rejection.
+
+    Args:
+        self: Bound Celery task instance.
+        tenant_id: Owning tenant UUID string.
+        job_id: WorkflowJob UUID string.
+        decision: Reviewer decision (`approve` or `reject`).
+        selected_redline_ids: Approved redline IDs.
+        comment: Optional reviewer rationale.
+
+    Returns:
+        dict[str, Any]: Final workflow completion payload.
+    """
+    settings = get_settings()
+    job_uuid = uuid.UUID(job_id)
+    tenant_uuid = uuid.UUID(tenant_id)
+
+    # API /approve gates duplicate calls via AWAITING_APPROVAL -> RESUMING; load thread_id first.
+    with sync_session_scope(settings) as session:
+        job = session.execute(
+            select(WorkflowJob).where(
+                WorkflowJob.id == job_uuid,
+                WorkflowJob.tenant_id == tenant_uuid,
+            )
+        ).scalar_one_or_none()
+        if job is None:
+            return {"status": "NOT_FOUND", "job_id": job_id}
+        thread_id = job.thread_id
+        matter_id = str(job.matter_id)
+        document_id = str(job.document_id)
+
+    try:
+        return resume_legal_workflow_graph(
+            settings,
+            thread_id=thread_id,
+            job_id=job_id,
+            decision=decision,
+            selected_redline_ids=selected_redline_ids,
+            comment=comment,
+        )
+    except Exception as exc:
+        retries = self.request.retries
+        if retries < self.max_retries:
+            raise self.retry(exc=exc, countdown=min(30, 2 ** (retries + 1))) from exc
+        # Surface FAILED only once retries are exhausted; re-raising routes the message to DLQ.
+        with sync_session_scope(settings) as session:
+            job = session.get(WorkflowJob, job_uuid)
+            if job is not None:
+                job.status = "FAILED"
+                job.error_message = str(exc)
+        publish_matter_event(
+            settings.redis_url,
+            tenant_id=tenant_id,
+            matter_id=matter_id,
+            job_id=job_id,
+            document_id=document_id,
+            event="workflow.failed",
+            step="failed",
+            status="FAILED",
+            payload={"error": str(exc)},
+        )
+        raise
