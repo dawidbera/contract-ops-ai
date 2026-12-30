@@ -8,6 +8,7 @@ import redis
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
+from contract_ops.api.deps import get_task_dispatcher
 from contract_ops.core.config import Settings
 from contract_ops.db.models import Document, DocumentChunk
 from contract_ops.db.mongo import MongoRepository
@@ -16,6 +17,19 @@ from contract_ops.main import create_app
 from contract_ops.workers.celery_app import celery_app
 from contract_ops.workers.events import matter_channel, redis_distributed_lock
 from contract_ops.workers.tasks import ingest_document
+
+
+class _StubDispatcher:
+    """In-test dispatcher preventing external worker races during synchronous apply()."""
+
+    def dispatch_ingestion(self, **_: object) -> str:
+        return uuid.uuid4().hex
+
+    def dispatch_workflow(self, **_: object) -> str:
+        return uuid.uuid4().hex
+
+    def dispatch_resume(self, **_: object) -> str:
+        return uuid.uuid4().hex
 
 
 def test_celery_queues_and_distributed_lock(settings: Settings) -> None:
@@ -33,6 +47,7 @@ def test_celery_queues_and_distributed_lock(settings: Settings) -> None:
 async def test_ingest_document_pipeline_end_to_end(settings: Settings) -> None:
     """Verify upload -> Azurite -> ingest_document -> Mongo AST + pgvector + Redis Pub/Sub."""
     app = create_app()
+    app.dependency_overrides[get_task_dispatcher] = lambda: _StubDispatcher()
     tenant_id = uuid.uuid4()
     headers = {"X-Tenant-ID": str(tenant_id)}
 

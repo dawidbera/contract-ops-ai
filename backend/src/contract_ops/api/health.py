@@ -87,6 +87,8 @@ async def _probe_rabbitmq(settings: Settings) -> DependencyStatus:
     def _ping() -> DependencyStatus:
         try:
             params = pika.URLParameters(settings.rabbitmq_url)
+            if not params.virtual_host:
+                params.virtual_host = "/"
             params.socket_timeout = settings.probe_timeout_seconds
             params.blocked_connection_timeout = settings.probe_timeout_seconds
             connection = pika.BlockingConnection(params)

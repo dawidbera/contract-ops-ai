@@ -69,6 +69,8 @@ def refresh_queue_depth_metrics() -> dict[str, int]:
     depths: dict[str, int] = {"ingestion": 0, "llm_workflows": 0, "dlq": 0}
     try:
         params = pika.URLParameters(settings.rabbitmq_url)
+        if not params.virtual_host:
+            params.virtual_host = "/"
         params.socket_timeout = 1.0
         conn = pika.BlockingConnection(params)
         try:

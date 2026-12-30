@@ -5,6 +5,7 @@ from typing import Protocol
 from celery import Celery
 
 from contract_ops.core.config import Settings
+from contract_ops.workers.celery_app import celery_app as configured_celery_app
 
 
 class TaskDispatcher(Protocol):
@@ -53,6 +54,15 @@ class CeleryTaskDispatcher:
             broker=settings.rabbitmq_url,
             backend=settings.redis_url,
         )
+        self._app.conf.task_default_exchange = configured_celery_app.conf.task_default_exchange
+        self._app.conf.task_default_exchange_type = (
+            configured_celery_app.conf.task_default_exchange_type
+        )
+        self._app.conf.task_default_routing_key = (
+            configured_celery_app.conf.task_default_routing_key
+        )
+        self._app.conf.task_queues = configured_celery_app.conf.task_queues
+        self._app.conf.task_routes = configured_celery_app.conf.task_routes
 
     def dispatch_ingestion(self, *, tenant_id: str, matter_id: str, document_id: str) -> str:
         """Send an `ingest_document` message to the `ingestion` queue.

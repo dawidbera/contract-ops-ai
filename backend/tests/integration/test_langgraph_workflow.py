@@ -5,6 +5,7 @@ import uuid
 from httpx import ASGITransport, AsyncClient
 
 from contract_ops.ai.pii import PIITokenVault
+from contract_ops.api.deps import get_task_dispatcher
 from contract_ops.core.config import Settings
 from contract_ops.db.blob import BlobStorageClient
 from contract_ops.db.models import WorkflowJob
@@ -18,9 +19,23 @@ from contract_ops.workers.tasks import (
 )
 
 
+class _StubDispatcher:
+    """In-test dispatcher avoiding race conditions when Docker worker is running."""
+
+    def dispatch_ingestion(self, **_: object) -> str:
+        return uuid.uuid4().hex
+
+    def dispatch_workflow(self, **_: object) -> str:
+        return uuid.uuid4().hex
+
+    def dispatch_resume(self, **_: object) -> str:
+        return uuid.uuid4().hex
+
+
 async def test_langgraph_workflow_interrupt_and_resume(settings: Settings) -> None:
     """Verify ingestion -> LangGraph workflow -> PostgresSaver interrupt -> resume -> export."""
     app = create_app()
+    app.dependency_overrides[get_task_dispatcher] = lambda: _StubDispatcher()
     tenant_id = uuid.uuid4()
     headers = {"X-Tenant-ID": str(tenant_id)}
 

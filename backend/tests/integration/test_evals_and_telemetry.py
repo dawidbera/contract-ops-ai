@@ -7,14 +7,29 @@ from unittest.mock import patch
 from httpx import ASGITransport, AsyncClient
 
 from contract_ops.ai.llm_router import LLMRouter, WorkflowAnalysisOutput
+from contract_ops.api.deps import get_task_dispatcher
 from contract_ops.core.config import Settings
 from contract_ops.main import create_app
 from contract_ops.workers.tasks import ingest_document, run_legal_workflow
 
 
+class _StubDispatcher:
+    """In-test dispatcher keeping Celery execution in-process for LLM spy evals."""
+
+    def dispatch_ingestion(self, **_: object) -> str:
+        return uuid.uuid4().hex
+
+    def dispatch_workflow(self, **_: object) -> str:
+        return uuid.uuid4().hex
+
+    def dispatch_resume(self, **_: object) -> str:
+        return uuid.uuid4().hex
+
+
 async def test_eval_pii_non_leakage_and_citation_grounding(settings: Settings) -> None:
     """Evaluate that raw PII never reaches LLMRouter and RAG citations stay strictly grounded."""
     app = create_app()
+    app.dependency_overrides[get_task_dispatcher] = lambda: _StubDispatcher()
     tenant_a = uuid.uuid4()
     tenant_b = uuid.uuid4()
     headers_a = {"X-Tenant-ID": str(tenant_a)}

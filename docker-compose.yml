@@ -1,5 +1,5 @@
-# Local infrastructure and application services for ContractOps AI.
-# All stateful components run locally at zero cloud cost.
+# Local infrastructure and full-stack application services for ContractOps AI.
+# All stateful and AI components run locally at zero cloud cost.
 name: contract-ops-ai
 services:
   postgres:
@@ -74,6 +74,80 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: contractops-api
+    # Run Alembic schema migrations automatically before launching FastAPI
+    command: >
+      sh -c "alembic upgrade head && uvicorn contract_ops.main:app --host 0.0.0.0 --port 8000"
+    environment:
+      APP_ENV: local
+      LLM_PROVIDER: ${LLM_PROVIDER:-mock}
+      DATABASE_URL: postgresql+asyncpg://contractops:contractops@postgres:5432/contractops
+      SYNC_DATABASE_URL: postgresql+psycopg://contractops:contractops@postgres:5432/contractops
+      MONGODB_URI: mongodb://mongodb:27017
+      MONGODB_DB: contractops
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672//
+      REDIS_URL: redis://redis:6379/0
+      AZURE_STORAGE_CONNECTION_STRING: DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;
+      AZURE_STORAGE_CONTAINER: contract-documents
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      azurite:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: contractops-worker
+    command: >
+      celery -A contract_ops.workers.celery_app worker -Q ingestion,llm_workflows --loglevel=info --concurrency=2
+    environment:
+      APP_ENV: local
+      LLM_PROVIDER: ${LLM_PROVIDER:-mock}
+      DATABASE_URL: postgresql+asyncpg://contractops:contractops@postgres:5432/contractops
+      SYNC_DATABASE_URL: postgresql+psycopg://contractops:contractops@postgres:5432/contractops
+      MONGODB_URI: mongodb://mongodb:27017
+      MONGODB_DB: contractops
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672//
+      REDIS_URL: redis://redis:6379/0
+      AZURE_STORAGE_CONNECTION_STRING: DefaultEndpointsProtocol=http;AccountName=devstoreaccount1;AccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==;BlobEndpoint=http://azurite:10000/devstoreaccount1;
+      AZURE_STORAGE_CONTAINER: contract-documents
+    depends_on:
+      api:
+        condition: service_healthy
+
+  web:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:8000
+        NEXT_PUBLIC_WS_URL: ws://localhost:8000
+    container_name: contractops-web
+    ports:
+      - "3000:3000"
+    depends_on:
+      api:
+        condition: service_healthy
 
 volumes:
   postgres_data:

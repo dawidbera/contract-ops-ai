@@ -7,15 +7,30 @@ from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 from starlette.websockets import WebSocketDisconnect
 
+from contract_ops.api.deps import get_task_dispatcher
 from contract_ops.core.config import Settings
 from contract_ops.main import create_app
 from contract_ops.workers.events import publish_matter_event
 from contract_ops.workers.tasks import ingest_document, run_legal_workflow
 
 
+class _StubDispatcher:
+    """In-test dispatcher preventing external worker races during deterministic SSE/HITL tests."""
+
+    def dispatch_ingestion(self, **_: object) -> str:
+        return uuid.uuid4().hex
+
+    def dispatch_workflow(self, **_: object) -> str:
+        return uuid.uuid4().hex
+
+    def dispatch_resume(self, **_: object) -> str:
+        return uuid.uuid4().hex
+
+
 async def test_hybrid_rag_sse_and_approve_endpoint(settings: Settings) -> None:
     """Verify hybrid RAG SSE stream (`citation`, `token`, `done`) and POST /approve."""
     app = create_app()
+    app.dependency_overrides[get_task_dispatcher] = lambda: _StubDispatcher()
     tenant_a = uuid.uuid4()
     tenant_b = uuid.uuid4()
     headers_a = {"X-Tenant-ID": str(tenant_a)}
