@@ -1,5 +1,6 @@
 """Celery task definitions for asynchronous document ingestion and agentic workflows."""
 
+import time
 import uuid
 from typing import Any
 
@@ -10,6 +11,7 @@ from contract_ops.ai.embeddings import EmbeddingProvider
 from contract_ops.ai.parser import parse_document_bytes
 from contract_ops.ai.workflow import execute_legal_workflow, resume_legal_workflow_graph
 from contract_ops.core.config import get_settings
+from contract_ops.core.telemetry import CELERY_TASK_DURATION_SECONDS
 from contract_ops.db.blob import BlobStorageClient
 from contract_ops.db.models import AuditLog, Document, DocumentChunk, WorkflowJob
 from contract_ops.db.mongo import MongoRepository
@@ -48,6 +50,7 @@ def ingest_document(
     doc_uuid = uuid.UUID(document_id)
     tenant_uuid = uuid.UUID(tenant_id)
     matter_uuid = uuid.UUID(matter_id)
+    started = time.perf_counter()
 
     with redis_distributed_lock(settings.redis_url, f"lock:ingest:{document_id}") as acquired:
         if not acquired:
@@ -163,6 +166,9 @@ def ingest_document(
                     "chunk_count": len(parsed.chunks),
                 },
             )
+            CELERY_TASK_DURATION_SECONDS.labels(
+                task_name="ingest_document", status="success"
+            ).observe(time.perf_counter() - started)
             return {
                 "status": "READY",
                 "document_id": document_id,
@@ -170,6 +176,9 @@ def ingest_document(
                 "chunk_count": len(parsed.chunks),
             }
         except Exception as exc:
+            CELERY_TASK_DURATION_SECONDS.labels(
+                task_name="ingest_document", status="error"
+            ).observe(time.perf_counter() - started)
             retries = self.request.retries
             if retries < self.max_retries:
                 raise self.retry(exc=exc, countdown=min(60, 2 ** (retries + 1))) from exc

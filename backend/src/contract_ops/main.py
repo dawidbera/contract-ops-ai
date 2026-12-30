@@ -9,13 +9,14 @@ from contract_ops.api.realtime import router as realtime_router
 from contract_ops.api.workflows import router as workflows_router
 from contract_ops.core.config import get_settings
 from contract_ops.core.errors import register_exception_handlers
+from contract_ops.core.telemetry import metrics_router, setup_telemetry
 
 
 def create_app() -> FastAPI:
     """Construct and configure the FastAPI application instance.
 
     Returns:
-        FastAPI: Configured ASGI application with CORS, error handlers, and API routes.
+        FastAPI: Configured ASGI application with CORS, OTel, Prometheus, and API routes.
     """
     settings = get_settings()
     app = FastAPI(
@@ -24,6 +25,7 @@ def create_app() -> FastAPI:
         description="Multi-tenant agentic legal workflow and document execution API.",
     )
     register_exception_handlers(app)
+    setup_telemetry(app)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins,
@@ -32,6 +34,7 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
     app.include_router(health_router)
+    app.include_router(metrics_router)
     app.include_router(workspace_router)
     app.include_router(workflows_router)
     app.include_router(realtime_router)

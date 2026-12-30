@@ -14,6 +14,11 @@ from contract_ops.ai.embeddings import EmbeddingProvider
 from contract_ops.ai.llm_router import LLMRouter
 from contract_ops.ai.pii import PIIAnonymizer, PIITokenVault
 from contract_ops.core.config import Settings
+from contract_ops.core.telemetry import (
+    LLM_COST_USD_TOTAL,
+    LLM_TOKENS_TOTAL,
+    PII_REDACTIONS_TOTAL,
+)
 from contract_ops.db.blob import BlobStorageClient
 from contract_ops.db.models import ApprovalDecision, AuditLog, DocumentChunk, Playbook, WorkflowJob
 from contract_ops.db.mongo import MongoRepository
@@ -150,6 +155,9 @@ def build_legal_graph(settings: Settings, checkpointer: PostgresSaver) -> Any:
             res = anonymizer.anonymize(str(clause.get("text", "")), existing_mapping=mapping)
             mapping = res.mapping
             redacted_total += res.total_redacted
+            for category, count in res.entity_counts.items():
+                if count > 0:
+                    PII_REDACTIONS_TOTAL.labels(category=category).inc(count)
             anonymized.append({**clause, "text": res.anonymized_text})
 
         vault.save_mapping(tenant_id=state["tenant_id"], job_id=state["job_id"], mapping=mapping)
@@ -237,6 +245,13 @@ def build_legal_graph(settings: Settings, checkpointer: PostgresSaver) -> Any:
         redlines_dicts = [r.model_dump() for r in output.redlines]
         requires_approval = any(r.get("severity") in ("HIGH", "MEDIUM") for r in redlines_dicts)
         tokens_used = output.input_tokens + output.output_tokens
+        LLM_TOKENS_TOTAL.labels(provider=output.provider, direction="input").inc(
+            output.input_tokens
+        )
+        LLM_TOKENS_TOTAL.labels(provider=output.provider, direction="output").inc(
+            output.output_tokens
+        )
+        LLM_COST_USD_TOTAL.labels(provider=output.provider).inc(float(output.estimated_cost_usd))
 
         mongo = MongoRepository(settings.mongodb_uri, settings.mongodb_db)
         try:
